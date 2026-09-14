@@ -2300,8 +2300,9 @@ def parse_args():
     p = argparse.ArgumentParser(description="Single-GPU GPT-like pretraining (PyTorch + transformers)")
 
     # data
-    p.add_argument("--train_folder", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3", help="Folder containing .txt files (recursively)")
-    p.add_argument("--train_folder_tokenID", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3-token-id", help="Folder containing .txt files (recursively)")
+    #p.add_argument("--train_folder", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3", help="Folder containing .txt files (recursively)")
+    p.add_argument("--train_folder", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3-token-id", help="Folder containing .txt files (recursively)")
+    #p.add_argument("--train_folder_tokenID", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3-token-id", help="Folder containing .txt files (recursively)")
     p.add_argument("--max_train_lines", type=int, default=None, help="max number of lines to read (for debugging)")
     # model / tokenizer
 
@@ -2318,14 +2319,14 @@ def parse_args():
     p.add_argument("--layer_idx", type=int, default=0, help="Index of the layer to use for tokenizer")
 
     # optimization (client-side)
-    p.add_argument("--per_device_train_batch_size", type=int, default=4)  # 提高batch_size充分利用显存
-    p.add_argument("--prefetch_size", type=int, default=3, help="Number of batches to prefetch in the background")
+    p.add_argument("--per_device_train_batch_size", type=int, default=6)  # 提高batch_size充分利用显存
+    p.add_argument("--prefetch_size", type=int, default=6, help="Number of batches to prefetch in the background")
     p.add_argument("--max_steps", type=int, default=-1)
     p.add_argument("--max_epochs", type=int, default=-1, help="Maximum number of training epochs")
     p.add_argument("--min_loss", type=float, default=0.01, help="Minimum loss threshold to stop training")
 
     p.add_argument("--gradient_accumulation_steps", type=int, default=32)  # 降低accumulation加快迭代
-    p.add_argument("--learning_rate", type=float, default=3e-4)  # 降低学习率提高稳定性
+    p.add_argument("--learning_rate", type=float, default=1e-4)  # 降低学习率提高稳定性
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--adam_beta1", type=float, default=0.9)
     p.add_argument("--adam_beta2", type=float, default=0.95)
@@ -2424,7 +2425,7 @@ def parse_args():
     p.add_argument("--fp16", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--bf16", action="store_true", help=argparse.SUPPRESS)
     #p.add_argument("--resume_from_checkpoint", type=str, default=None, help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
-    p.add_argument("--resume_from_checkpoint", type=str, default="/root/autodl-tmp/MandelbrotV1/outputs_incremental_pretraining_middle2/checkpoint-313500", help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
+    p.add_argument("--resume_from_checkpoint", type=str, default="/root/autodl-tmp/MandelbrotV1/outputs_incremental_pretraining_middle2/checkpoint-400000_new", help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--by_eos", type=bool, default = None, help="是否按EOS截断")
     p.add_argument("--is_Distribution", type=bool, default=True, help="是否分布式增量预训练")
@@ -2534,7 +2535,7 @@ def parse_args():
     p.add_argument(
         "--freeze_embeddings",
         type=bool,
-        default=True
+        default=False
         ,
         help="When using --train_only_*, also keep embeddings trainable (default: frozen).",
     )
@@ -2623,7 +2624,7 @@ def parse_args():
     p.add_argument("--log_dir", type=str, default="../MandelbrotV1/outputs_france_reduction_incremental_pretraining/runs/logs_251111", help="Tensorboard log dir")
     p.add_argument("--save_images", action="store_true", help="Whether to save input images to TensorBoard")
     p.add_argument("--log_interval", type=int, default=3, help="Interval (in epochs) to log images to TensorBoard")
-
+    p.add_argument("--grok_fast_alpha", type=float, default=0.98, help="Alpha value for Grok-fast gradient fusion")
     p.add_argument(
         "--render_torchviz_graphs",
         type=bool,
@@ -3500,6 +3501,7 @@ def main():
                 # 自定义业务参数安全进入 __init__，绝不经过任何黑盒
                 model = MandelbrotV1ForCausalLM(
                     config=config, 
+                    #torch_dtype=torch.bfloat16,
                     start_block_idx=start_block_idx, 
                     end_block_idx=end_block_idx,
                     start_expert_id=start_expert_id,
@@ -3546,6 +3548,7 @@ def main():
         # 无预训练权重，直接随机初始化
         model = MandelbrotV1ForCausalLM(
             config=config, 
+            #torch_dtype=torch.bfloat16,
             start_block_idx=start_block_idx,
             end_block_idx=end_block_idx,
             start_expert_id=start_expert_id,
@@ -4013,71 +4016,54 @@ def main():
         else:
             print("[GradDebug] target=all trainable parameters")
 
-    def _build_state_dict_for_save(model_for_save: nn.Module, *, trainable_only: bool = False,layer_idx: int = -1,hidden_size: int = 128):
+    def _build_state_dict_for_save(model_for_save: nn.Module, *, trainable_only: bool = False, layer_idx: int = -1, hidden_size: int = 128):
         # FSDP: 需要收集全量 state_dict（默认是分片的）
         if _fsdp_enabled and isinstance(model_for_save, FSDP):
             save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=(not ddp_enabled or is_main_process()))
             with FSDP.state_dict_type(model_for_save, StateDictType.FULL_STATE_DICT, save_policy):
                 state_dict = model_for_save.state_dict()
-        else:
-            state_dict = model_for_save.state_dict()
+            # FSDP 已经 offload_to_cpu=True，直接返回过滤后的字典即可
+            # (此处省略 FSDP 的过滤逻辑，假设 FSDP 下不需要额外过滤)
+            return state_dict 
 
-        # 获取 unwrapped model 引用（FSDP/DDP 包装下也能访问）
+        # 获取 unwrapped model 引用
         _model_inner = model_for_save.module if hasattr(model_for_save, "module") else model_for_save
-        old_key = _model_inner.model.embedding_manager._old_key(layer_idx, hidden_size) if layer_idx>=0 else ""
+        old_key = _model_inner.model.embedding_manager._old_key(layer_idx, hidden_size) if layer_idx >= 0 else ""
 
-        """构建用于保存的 state dict，排除 blocks、norm、lm_head 和 embedding"""
-    
-        # 定义所有需要排除的前缀
+        # 定义所有需要包含的前缀
         include_prefixes = []
-        
-        # 1. 排除 blocks（索引 < start_block_idx）
         for block_idx in range(len(_model_inner.model.blocks)):
-
             if _model_inner.model.blocks[block_idx].need_normal:
-
                 include_prefixes.append(f'model.blocks.{block_idx}.')
-            
-                # 2. 排除 norm 层
                 include_prefixes.append(f'model.norm.{block_idx}.')
-                
-                # 3. 排除 lm_head
                 include_prefixes.append(f'lm_head.{block_idx}.')
-                
-                # 4. 排除 embedding 层
                 include_prefixes.append(f'model.embedding_manager.units.L{block_idx}_')
-
                 include_prefixes.append(f'model.embedding_manager.units.O_L{block_idx}_')
-
                 
-        if layer_idx>=0:
-            include_prefixes.append(f'model.embedding_manager.units.{ old_key}')
+        if layer_idx >= 0:
+            include_prefixes.append(f'model.embedding_manager.units.{old_key}')
 
         def should_include(name: str) -> bool:
             return any(name.startswith(prefix) for prefix in include_prefixes)
-        
-        trainable_names = []
-        
+
+        # ✅ 核心优化：边遍历边过滤，边转换边搬到 CPU，绝不产生完整的 GPU state_dict 副本！
+        converted_state_dict = {}
         for name, param in _model_inner.named_parameters():
-            # 只保存可训练参数
+            # 1. 只保存可训练参数
             if trainable_only and not param.requires_grad:
                 continue
             
-            # 检查是否需要排除
+            # 2. 检查是否需要包含
             if should_include(name) and param.device.type != 'meta':
-                trainable_names.append(name)
-            
-        state_dict = {name: tensor for name, tensor in state_dict.items() if name in trainable_names}
-  
-        if save_weight_dtype == torch.float32:
-            return dict(state_dict)
+                # 3. 直接在 CPU 上操作，避免 GPU 显存翻倍
+                value = param.detach().cpu()
+                
+                # 4. 类型转换
+                if save_weight_dtype == torch.float32 or not torch.is_floating_point(value):
+                    converted_state_dict[name] = value
+                else:
+                    converted_state_dict[name] = value.to(dtype=save_weight_dtype)
 
-        converted_state_dict = {}
-        for name, tensor in state_dict.items():
-            value = tensor.detach()
-            if torch.is_floating_point(value):
-                value = value.to(dtype=save_weight_dtype)
-            converted_state_dict[name] = value.cpu()
         return converted_state_dict
 
     def _set_config_torch_dtype(model_for_save: nn.Module):
@@ -4249,8 +4235,8 @@ def main():
             _model_for_dataset = model.module if (ddp_enabled and hasattr(model, "module")) else model
             dataset = StreamingTextDataset(
                 config,
-                #folder=args.train_folder,
-                folder=args.train_folder_tokenID,
+                folder=args.train_folder,
+                #folder=args.train_folder_tokenID,
                 tokenizer=None,
                 pad_mode=args.pad_mode,
                 tokenizer_name=args.tokenizer_name,
@@ -4281,7 +4267,7 @@ def main():
             dataset.tokenizer = MandelbrotV1TokenizerManager.tokenizer_manager.tokenizers[layer_idx]
             
             # ---- DDP 数据分片：创建后替换 dataset 的文件列表（只改训练脚本，不改 BaseTextDataset） ----
-            if ddp_enabled and len(_rank_files) > 0:
+            if ddp_enabled and len(_rank_files) > 0 and False:
                 dataset.files_txt = [Path(f) for f in _rank_files if f.lower().endswith(".txt")]
                 dataset.files_jsonl = [Path(f) for f in _rank_files if f.lower().endswith(".jsonl")]
                 if is_main_process():
@@ -5078,13 +5064,15 @@ def main():
         print(f"✅ Block-output cache generation done: {cached} files in {args.block_cache_dir} (skipped_short={skipped_short})")
         return
 
-    def save_checkpoint_common_logic(model, args, global_step=None, epoch=None,layer_idx: int = -1,hidden_size: int = 128):
+    def save_checkpoint_common_logic(model, args, optimizer, scheduler,scaler, global_step=None, epoch=None,layer_idx: int = -1,hidden_size: int = 128,is_incremental_expand=False,precision_mode="fp32",use_fp16=False,use_bf16=False):
         """
         保存检查点的通用逻辑
         
         Args:
             model: 要保存的模型
             args: 训练参数
+            optimizer: 优化器
+            scheduler: 调度器
             global_step: 全局步数（用于step-based保存）
             epoch: 当前轮次（用于epoch-based保存）
         """
@@ -5211,6 +5199,39 @@ def main():
         elif epoch is not None:
             print(f"✅ Epoch checkpoint saved successfully at epoch {epoch}")
 
+
+
+        torch.save({
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+            "precision_mode": precision_mode,
+            "use_fp16": int(use_fp16),
+            "use_bf16": int(use_bf16),
+            "global_step": global_step,
+            "epoch": epoch,
+        }, os.path.join(save_dir, "trainer_state.pt"))
+
+        print(f"ℹ️ Skipping final trainer_state.pt save for incremental training (dir={save_dir})")
+         # ==========================================
+        # ✅ 核心修复：保存后强制清理显存残留
+        # ==========================================
+        # 1. 显式删除可能残留的巨大字典引用
+        if 'save_state_dict' in locals():
+            del save_state_dict
+        if 'shard_save_source' in locals():
+            del shard_save_source
+            
+        # 2. 强制触发 Python 垃圾回收，释放被字典引用的 Tensor
+        import gc
+        gc.collect()
+        
+        # 3. 强制把显存还给系统
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        # ==========================================
+
+
         # DDP: ensure all ranks wait for rank 0 to finish saving before continuing training
         if ddp_enabled and False:
             dist.barrier()
@@ -5332,6 +5353,8 @@ def main():
         if dataset is not None:
             dataset.model=model
             dataset._wait_for_memory_available()
+
+    model = model.to(torch.bfloat16)
 
     for epoch in range(resume_epoch, effective_num_train_epochs):
         for batch in dataloader:
@@ -5603,7 +5626,7 @@ def main():
             loss_for_log = loss.detach()
 
             if not torch.isfinite(loss):
-                save_checkpoint_common_logic(model, args, global_step=global_step, epoch=epoch,layer_idx=layer_idx,hidden_size=config.hidden_size)
+                save_checkpoint_common_logic(model, args, optimizer, scheduler,scaler,global_step=global_step, epoch=epoch,layer_idx=layer_idx,hidden_size=config.hidden_size)
                 #save_checkpoint(model, optimizer, epoch, global_step, os.path.join(args.ckpt_dir, f"nan_step{global_step}.pt"))
                 print("[ERROR] loss 非有限值，退出训练")
             else:
@@ -5622,7 +5645,20 @@ def main():
                 if loss.grad_fn is not None and not MandelbrotV1ForCausalLM.use_cross_card_op:
                     scaler.scale(loss).backward()
 
-            
+            if args.use_cross_card_op:
+                # 初始化一个缓存字典，用于存储历史梯度
+                grads = {}
+                # 在训练循环中，每次反向传播后、优化器更新前加入：
+                for name, param in model.named_parameters():
+                    if param.grad is not None:
+                        # 如果缓存中没有该参数的梯度，初始化为当前梯度
+                        if name not in grads:
+                            grads[name] = param.grad.clone().detach()
+                        else:
+                            # 核心公式：保留一部分历史梯度（慢梯度），融合当前梯度
+                            grads[name] = args.grok_fast_alpha * grads[name] + (1 - args.grok_fast_alpha) * param.grad
+                            # 将融合后的梯度替换回原梯度（alpha 通常设为 0.98）
+                            param.grad.data = grads[name]
  
             
             if (global_step + 1) % args.gradient_accumulation_steps == 0:
@@ -5693,8 +5729,8 @@ def main():
                 tb_writer.add_scalar('valid/loss', val_loss, global_step)
                 # print(f"[EVAL] step={global_step} val_loss={val_loss:.4f}")
 
-                def _save_checkpoint(model, optimizer, epoch, global_step, path):
-                    save_checkpoint_common_logic(model, args, global_step=global_step, epoch=epoch,layer_idx=layer_idx,hidden_size=config.hidden_size)
+                def _save_checkpoint(model, optimizer, scheduler,scaler, epoch, global_step, path):
+                    save_checkpoint_common_logic(model, args, optimizer, scheduler,scaler, global_step=global_step, epoch=epoch,layer_idx=layer_idx,hidden_size=config.hidden_size)
 
                 path=os.path.join(args.output_dir, args.ckpt_dir)
                 if early.step(val_loss, model=model, optimizer=optimizer, epoch=epoch, global_step=global_step, ckpt_dir=path):
@@ -5951,7 +5987,7 @@ def main():
             
             # checkpoint
             if global_step > 0 and global_step % args.save_steps == 0 and args.save_steps > 0:
-                save_checkpoint_common_logic(model, args, global_step=global_step,layer_idx=layer_idx,hidden_size=config.hidden_size)
+                save_checkpoint_common_logic(model, args, optimizer, scheduler,scaler, global_step=global_step,layer_idx=layer_idx,hidden_size=config.hidden_size)
         
                 print(f"✅ Checkpoint saved successfully")
             global_step += 1
@@ -5972,7 +6008,7 @@ def main():
             # relative epoch count since resume (1-based)
             rel_epoch = (epoch - resume_epoch + 1)
             if save_epochs > 0 and (rel_epoch % save_epochs == 0):
-                save_checkpoint_common_logic(model, args, epoch=epoch,layer_idx=layer_idx,hidden_size=config.hidden_size)
+                save_checkpoint_common_logic(model, args, optimizer, scheduler,scaler, epoch=epoch,layer_idx=layer_idx,hidden_size=config.hidden_size,is_incremental_expand=True,)
 
                 print(f"✅ Epoch checkpoint saved successfully")
                 

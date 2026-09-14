@@ -13,7 +13,7 @@ global_vars["is_Loss_Log"] = True
 for k in ('HTTP_PROXY','HTTPS_PROXY','http_proxy','https_proxy','ALL_PROXY','all_proxy'):
     os.environ.pop(k, None)
 os.environ['NO_PROXY'] = 'localhost,127.0.0.1,::1'
-from BaseTextDataset import StreamingTextDataset, worker_init_fn, MandelbrotV1ForCausalInferenceModel
+from BaseTextDataset import StreamingTextDataset, worker_init_fn, MandelbrotV1ForCausalInferenceModel,_worker_context
 from train_pretrain_france_client1 import IntrinsicDimensionAnalyzer
 from train_pretrain_france_client1 import IntrinsicDimensionAnalyzer, collect_and_reset_losses
 from transformers import LogitsProcessor
@@ -22,12 +22,12 @@ import unicodedata
 
 
 p = argparse.ArgumentParser()
-p.add_argument("--model_root", default="../MandelbrotV1/configs/client")
-p.add_argument("--checkpoint_dir", default="../MandelbrotV1/outputs_incremental_pretraining_client/checkpoint-epoch-0")
+p.add_argument("--model_root", default="../MandelbrotV1/08_29/client/checkpoint-200000")
+p.add_argument("--checkpoint_dir", default="../MandelbrotV1/08_29/client/checkpoint-200000")
 p.add_argument("--tokenizer_dir", default="../MandelbrotV1/tok_26layers4/26_tokenizers")
 p.add_argument("--local_rank", type=int, default=-1,
                    help="Local rank for distributed training. Set by torchrun/launch utility automatically.")
-p.add_argument("--prompt", default="I'd like to see more computer language instructions like the")
+p.add_argument("--prompt", default="During a repair task in the community kitchen, Riley pressed the brake pedal while a bicycle was moving on a dry path. What was the most likely direct result?\n\nA. The bicycle slowed down.\nB. The path disappeared.\nC. The wheels became square.\nD. The bicycle accelerated by itself.")
 p.add_argument("--max_new_tokens", type=int, default=20)
 args = p.parse_args()
 torch.cuda.empty_cache() 
@@ -185,25 +185,32 @@ autocast_kwargs = {
 model.custom_dataset = ds
 
 #processor = StrictEnglishLogitsProcessor(tokenizer)
+from torch.profiler import profile, ProfilerActivity
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+    record_shapes=True,       # 记录张量形状
+    profile_memory=True,      # 记录显存使用
+    with_stack=True           # 记录调用栈
+) as prof:
+    with torch.amp.autocast(**autocast_kwargs):
+        outputs = model.generate(
+            input_ids, 
+            attention_mask=attention_mask,  # 显式指定关键字，避免被误认为 generation_config
+            max_new_tokens=128, 
+            cache_implementation="legacy",
+            do_sample=False ,
+            #temperature=1,
+            top_p=1,
+            repetition_penalty=1.1,
+            #logits_processor=[processor], 
+            pad_token_id=pad_token_id,
+            use_cache=True,
+            eos_token_id=eos_token_id,
+            bos_token_id=bos_token_id,
+        )
 
-with torch.amp.autocast(**autocast_kwargs):
-    outputs = model.generate(
-        input_ids, 
-        attention_mask=attention_mask,  # 显式指定关键字，避免被误认为 generation_config
-        max_new_tokens=128, 
-        cache_implementation="legacy",
-        do_sample=False ,
-        #temperature=1,
-        top_p=1,
-        repetition_penalty=1.1,
-        #logits_processor=[processor], 
-        pad_token_id=pad_token_id,
-        use_cache=True,
-        eos_token_id=eos_token_id,
-        bos_token_id=bos_token_id,
-    )
-
-
+prof.export_chrome_trace("logs/client_trace.json")
+prof.key_averages().table(sort_by="cuda_time_total", row_limit=20)
 full_seq = outputs[0].tolist()
 new_part = full_seq[len(global_ids):]
 print(f"[Decode] generated {len(new_part)} new tokens")
@@ -217,3 +224,20 @@ except Exception as e:
 print("\n=== 生成结果(多层解码) ===")
 print(result_text.get('text'))
 print("\n✅ 推理完成 (多层)")
+
+import mandelbrot_service_pb2_grpc
+import mandelbrot_service_pb2
+import threading
+global_step=1
+
+req = mandelbrot_service_pb2.SignalRequest(
+worker_id=ds.client_worker_id,
+signal_name="TRAINING_FINISH",
+message=f"worker:{ds.client_worker_id}, final_step:{global_step}",
+step=global_step
+)
+sub=_worker_context['grpc_stub']
+# 用守护线程异步发送，防止阻塞主进程退出
+if sub:
+    threading.Thread(target=lambda: sub.SendSignal(req, timeout=5), daemon=True).start()
+    print(f"[Client {ds.client_worker_id}] Training finished, TRAINING_FINISH signal reported.")
