@@ -1,10 +1,12 @@
 # MandelbrotV1-Distributed-Pretraining
 
-This repository contains the distributed pretraining setup used for our
-four-GPU experiments. The default cluster runs four processes on one Linux
+This repository contains the distributed pretraining setup used for four-RTX-5090 GPU experiments. The default cluster runs four processes on one Linux
 machine: one server, two middle servers, and one client.
 
-> Using this distributed setup, a 5B-parameter model can be pretrained from scratch for approximately USD 1,500.
+## Highlights
+
+- A 5B-parameter model can be pretrained from scratch for approximately USD 1,500.
+- Single-GPU training throughput exceeds 10,000 tokens per second on an RTX 5090, with an aggregate throughput of over 40,000 tokens per second across four GPUs under the tested configuration.
 
 ## Global Initiative
 
