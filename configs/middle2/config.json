@@ -31,6 +31,7 @@
   "middle_incremental_port": 8001,
   "incremental_pretraining": true,
   "incremental_url": "127.0.0.1",
+  "max_message_length": 1342177280,
   "use_nccl_transport": true,
   "initializer_range": 0.02,
   "intermediate_size": 128,
@@ -305,5 +306,6 @@
   "vocab_size": 420,
   "weight_para_indep_scale": 1.0,
   "_attn_implementation": "flash_attention_2",
-  "_pre_quantization_dtype": "bfloat16"
+  "_pre_quantization_dtype": "bfloat16",
+  "use_pos_embedding_input":true
 }

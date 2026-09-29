@@ -33,7 +33,7 @@
   "incremental_url": "127.0.0.1",
   "initializer_range": 0.02,
   "intermediate_size": 128,
-  "max_message_length": 134217728,
+  "max_message_length": 1342177280,
   "use_nccl_transport": true,
   "kv_lora_rank": 512,
   "layer_dimdiff": {
@@ -306,5 +306,6 @@
   "vocab_size": 420,
   "weight_para_indep_scale": 1.0,
   "_attn_implementation": "flash_attention_2",
-  "_pre_quantization_dtype": "bfloat16"
+  "_pre_quantization_dtype": "bfloat16",
+  "use_pos_embedding_input":true
 }
