@@ -2253,25 +2253,7 @@ def get_cosine_schedule_with_warmup_and_min_lr(optimizer, num_warmup_steps, num_
 print(f"TOP import pid={os.getpid()}, __name__=__name__", flush=True)
 
 
-def get_cosine_schedule_with_warmup_and_min_lr(optimizer, num_warmup_steps, num_training_steps, min_lr_ratio=0.1, last_epoch=-1):
-    """
-    Create a schedule with a learning rate that decreases following a cosine curve after linear warmup.
-    The minimum learning rate is determined by min_lr_ratio * initial_lr.
-    """
-    def lr_lambda(current_step):
-        if current_step < num_warmup_steps:
-            # +1 避免 step 0 时 lr=0，同时保证 warmup 最后一步 lr=base_lr
-            return float(current_step + 1) / float(max(1, num_warmup_steps))
-        if num_training_steps <= num_warmup_steps:
-            return 1.0  # 无 decay：warmup 后保持 constant lr
-        progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-        progress = min(max(progress, 0.0), 1.0)  # 钳制在 [0, 1]，防止负值或越界
-        cosine_factor = (math.cos(math.pi * progress) + 1) / 2
-        return max(min_lr_ratio, cosine_factor)
-    
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda, last_epoch)
 
-print(f"TOP import pid={os.getpid()}, __name__=__name__", flush=True)
 
 # ===== 1. 添加资源监控函数 =====
 def check_memory():
@@ -2410,7 +2392,14 @@ def cleanup_ddp():
     if dist.is_available() and dist.is_initialized():
         dist.destroy_process_group()
 
-
+def parse_expert_mapping(arg_value):
+    try:
+        key, value = arg_value.split(":")
+        return int(key), int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"Invalid format '{arg_value}'. Expected format: block_idx:expert_id (e.g., 5:2)"
+        )
 # ------------------------
 # Training
 # ------------------------
@@ -2420,9 +2409,11 @@ def parse_args():
     # data
     #p.add_argument("--train_folder", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3", help="Folder containing .txt files (recursively)")
     p.add_argument("--train_folder", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3-token-id", help="Folder containing .txt files (recursively)")
-    #p.add_argument("--train_folder_tokenID", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3-token-id", help="Folder containing .txt files (recursively)")
+    p.add_argument("--valid_train_folder", type=str,default=None, help="Folder containing .txt files (recursively)")
+    #p.add_argument("--valid_train_folder", type=str,default="/root/autodl-tmp/MandelbrotV1/10GB-BLSZ-1024-0820-detect-clean-dup-3-token-id", help="Folder containing .txt files (recursively)")
     p.add_argument("--max_train_lines", type=int, default=None, help="max number of lines to read (for debugging)")
     # model / tokenizer
+    p.add_argument("--max_valid_batches", type=int, default=1, help="max number of batches to read (for debugging)")
 
     _default_tokenizer_dir = os.path.join(os.path.dirname(__file__), "trained_tokenizer_test3")
     p.add_argument("--tokenizer_name", type=str, default="/root/autodl-tmp/MandelbrotV1/gemma3_tok_26layers4/gemma3_26layers_v2", help="Tokenizer to use (default: gpt2)")
@@ -2438,13 +2429,14 @@ def parse_args():
 
     # optimization (client-side)
     p.add_argument("--per_device_train_batch_size", type=int, default=6)  # 提高batch_size充分利用显存
-    p.add_argument("--prefetch_size", type=int, default=6, help="Number of batches to prefetch in the background")
+    p.add_argument("--prefetch_size", type=int, default=4, help="Number of batches to prefetch in the background")
     p.add_argument("--max_steps", type=int, default=-1)
     p.add_argument("--max_epochs", type=int, default=2, help="Maximum number of training epochs")
     p.add_argument("--min_loss", type=float, default=-1, help="Minimum loss threshold to stop training")
-
+    p.add_argument("--use_valid_dataset", type=bool, default=False, help="是否使用验证集")
     p.add_argument("--gradient_accumulation_steps", type=int, default=32)  # 降低accumulation加快迭代
     p.add_argument("--learning_rate", type=float, default=1e-4)  # 降低学习率提高稳定性
+    p.add_argument("--use_embedding_3D_view", type=bool, default=False, help="是否使用3D视图嵌入")
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--adam_beta1", type=float, default=0.9)
     p.add_argument("--adam_beta2", type=float, default=0.95)
@@ -2460,6 +2452,7 @@ def parse_args():
     p.add_argument("--logging_steps", type=int, default=100)  # 更频繁的日志输出，便于监控
     p.add_argument("--logging_epochs", type=int, default=100, help="Log metrics every N epochs (like logging_steps)")
     p.add_argument("--global_vars_interval", type=int, default=100, help="每多少步将全局变量写入JSON文件（默认与--logging_steps相同）")
+    p.add_argument("--global_vars_is_Loss_Log", type=bool, default=False, help="是否开启全局打印变量功能（默认False）")
     p.add_argument(
         "--debug_grad_stats",
         action="store_true",
@@ -2526,6 +2519,8 @@ def parse_args():
     p.add_argument("--save_steps", type=int, default=-1)
     p.add_argument("--save_epochs", type=int, default=-1, help="Save checkpoint every N epochs when --save_strategy epoch")
     p.add_argument("--use_cross_card_op", type=bool, default=True, help="是否使用梯度回传")
+    p.add_argument("--use_adamw8bit", type=bool, default=True, help="是否使用adamw8bit")
+    p.add_argument("--use_full_dtype", type=bool, default=True, help="是否使用use_full_dtype")
     p.add_argument(
         "--precision",
         type=str,
@@ -2542,8 +2537,8 @@ def parse_args():
     )
     p.add_argument("--fp16", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--bf16", action="store_true", help=argparse.SUPPRESS)
-    #p.add_argument("--resume_from_checkpoint", type=str, default=None, help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
-    p.add_argument("--resume_from_checkpoint", type=str, default="/root/autodl-tmp/MandelbrotV1/outputs_incremental_pretraining_client/checkpoint-400000_new", help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
+    p.add_argument("--resume_from_checkpoint", type=str, default=None, help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
+    #p.add_argument("--resume_from_checkpoint", type=str, default="/root/autodl-tmp/MandelbrotV1/outputs_incremental_pretraining_client/checkpoint-200000_new_new", help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--by_eos", type=bool, default = None, help="是否按EOS截断")
     p.add_argument("--is_Distribution", type=bool, default=True, help="是否分布式增量预训练")
@@ -2653,7 +2648,7 @@ def parse_args():
     p.add_argument(
         "--freeze_embeddings",
         type=bool,
-        default=False
+        default=True
         ,
         help="When using --train_only_*, also keep embeddings trainable (default: frozen).",
     )
@@ -2723,16 +2718,19 @@ def parse_args():
         help="When training from block-output cache: stop executing at this block idx (usually cache_after_block_idx).",
     )
     p.add_argument(
-        "--cache_start_expert_id",
-        type=int,
-        default=0,
-        help="When training from block-output cache: start executing from this block idx (usually cache_after_block_idx+1).",
+        "--cache_start_expert_ids",
+        type=parse_expert_mapping,
+        nargs="+",
+        default=[(25,1)],
+        help="Mapping of block_idx to start_expert_id. Format: block_idx:expert_id (e.g., 5:2 10:4)",
     )
+
     p.add_argument(
-        "--cache_end_expert_id",
-        type=int,
-        default=0,
-        help="When training from block-output cache: stop executing at this block idx (usually cache_after_block_idx).",
+        "--cache_end_expert_ids",
+        type=parse_expert_mapping,
+        nargs="+",
+        default=[(25,2)],
+        help="Mapping of block_idx to end_expert_id. Format: block_idx:expert_id (e.g., 5:2 10:4)",
     )
     p.add_argument("--max_seq_length", type=int, default=512, help="Maximum sequence length")
     p.add_argument("--dataloader_num_workers", type=int, default=0, help="Number of subprocesses for data loading")
@@ -2796,7 +2794,7 @@ def parse_args():
     )
     p.add_argument("--grad_norm_threshold", type=float, default=None, help="Gradient norm threshold for explosion detection")
     p.add_argument("--eval_every_steps", type=int, default=20, help="Evaluate every N steps")
-    p.add_argument("--valid_loader", type=DataLoader, default=None, help="Path to validation data folder")
+    #p.add_argument("--valid_loader", type=DataLoader, default=None, help="Path to validation data folder")
     
     p.add_argument("--device", type=str, choices=["auto", "cuda", "cpu"], default="auto", help="Device to run training on: 'auto' (default), 'cuda', or 'cpu'")
     p.add_argument("--train_with_inference", type=bool, default=False, help="Whether to train with inference mode enabled (torch.inference_mode())")
@@ -3189,7 +3187,7 @@ def main():
     print("[ImportCheck] modeling_MandelbrotV1:", modeling_module.__file__)
 
 
-    log_dir=os.path.join(args.output_dir, "logs_251104")
+    log_dir=os.path.join(args.output_dir, f"logs_{int(time.time())}")
     os.makedirs(log_dir, exist_ok=True)
 
     # Only rank 0 writes to TensorBoard; others get a no-op writer
@@ -3585,8 +3583,8 @@ def main():
     start_block_idx = int(args.cache_start_block_idx)
     end_block_idx = int(args.cache_end_block_idx)
 
-    start_expert_id = int(args.cache_start_expert_id)
-    end_expert_id = int(args.cache_end_expert_id)
+    start_expert_ids = dict(args.cache_start_expert_ids) if args.cache_start_expert_ids else None
+    end_expert_ids = dict(args.cache_end_expert_ids) if args.cache_end_expert_ids else None
 
     if args.generate_block_output_cache or args.use_block_output_cache:
         total_blocks = int(getattr(config, "num_hidden_blocks", 0) or 0)
@@ -3632,11 +3630,10 @@ def main():
                 # 自定义业务参数安全进入 __init__，绝不经过任何黑盒
                 model = MandelbrotV1ForCausalLM(
                     config=config, 
-                    #torch_dtype=torch.bfloat16,
                     start_block_idx=start_block_idx, 
                     end_block_idx=end_block_idx,
-                    start_expert_id=start_expert_id,
-                    end_expert_id=end_expert_id,
+                    start_expert_ids=start_expert_ids,
+                    end_expert_ids=end_expert_ids,
                     is_Distribution=args.is_Distribution, 
                     distribution_Type=args.distribution_Type
                 )
@@ -3678,12 +3675,11 @@ def main():
     else:
         # 无预训练权重，直接随机初始化
         model = MandelbrotV1ForCausalLM(
-            config=config,
-            #torch_dtype=torch.bfloat16, 
+            config=config, 
             start_block_idx=start_block_idx,
             end_block_idx=end_block_idx,
-            start_expert_id=start_expert_id,
-            end_expert_id=end_expert_id,
+            start_expert_ids=start_expert_ids,
+            end_expert_ids=end_expert_ids,
             is_Distribution=args.is_Distribution,
             distribution_Type=args.distribution_Type,
         )
@@ -4367,7 +4363,6 @@ def main():
             dataset = StreamingTextDataset(
                 config,
                 folder=args.train_folder,
-                #folder=args.train_folder_tokenID,
                 tokenizer=None,
                 pad_mode=args.pad_mode,
                 tokenizer_name=args.tokenizer_name,
@@ -4396,7 +4391,40 @@ def main():
             )
             dataset.tm=MandelbrotV1TokenizerManager.tokenizer_manager
             dataset.tokenizer = MandelbrotV1TokenizerManager.tokenizer_manager.tokenizers[layer_idx]
-            
+
+            if args.valid_train_folder :
+                valid_dataset = StreamingTextDataset(
+                    config,
+                    folder=args.valid_train_folder,
+                    tokenizer=None,
+                    pad_mode=args.pad_mode,
+                    tokenizer_name=args.tokenizer_name,
+                    tokenizer_layer_idx=layer_idx,
+                    block_size=args.block_size,
+                    batch_size=batch_size,
+                    eos_token_id=eos_id,
+                    max_lines=args.max_train_lines,
+                    by_eos=args.by_eos,
+                    add_special_tokens=args.add_special_tokens,
+                    use_dimensionality_reduction=use_dimensionality_reduction,
+                    is_Distribution=args.is_Distribution,
+                    distribution_Type=args.distribution_Type,
+                    worker_id= args.worker_id,
+                    model=_model_for_dataset,
+                    ddp_enabled=ddp_enabled,
+                    seed=args.seed,
+                    use_gradient_checkpointing=_need_gc,
+                    use_triple=args.use_triple,
+                    use_compute_comm_overlap=args.use_compute_comm_overlap,
+                    mem_threshold=args.mem_threshold,
+                    vram_threshold=args.vram_threshold,
+                    save_epochs=args.save_epochs,
+                    save_steps=args.save_steps,
+                    use_cross_card_op=args.use_cross_card_op
+                )
+                valid_dataset.tm=MandelbrotV1TokenizerManager.tokenizer_manager
+                valid_dataset.tokenizer = MandelbrotV1TokenizerManager.tokenizer_manager.tokenizers[layer_idx]
+
             # ---- DDP 数据分片：创建后替换 dataset 的文件列表（只改训练脚本，不改 BaseTextDataset） ----
             if ddp_enabled and len(_rank_files) > 0 and False:
                 dataset.files_txt = [Path(f) for f in _rank_files if f.lower().endswith(".txt")]
@@ -4444,8 +4472,23 @@ def main():
         worker_init_fn=global_worker_init_fn if args.dataloader_num_workers > 0 else None,
         prefetch_size=args.prefetch_size
     )
+    if args.valid_train_folder :
+        valid_dataloader = AsyncPrefetchDataLoader(
+                valid_dataset,
+                batch_size=None if args.is_Distribution and args.distribution_Type!="client" else batch_size,
+                num_workers=args.dataloader_num_workers,
+                drop_last=bool(args.dataloader_drop_last),
+                collate_fn=collate_fn,
+                prefetch_factor=3 if args.dataloader_num_workers > 0 else None,
+                pin_memory=not nccl_mgr.use_nccl,
+                persistent_workers=bool(args.dataloader_num_workers > 0),
+                worker_init_fn=global_worker_init_fn if args.dataloader_num_workers > 0 else None,
+                prefetch_size=args.prefetch_size
+            )
+        global_worker_init_fn(-1,valid_dataset)
 
     global_worker_init_fn(-1,dataset)
+    
 
     _need_gc=dataset.use_gradient_checkpointing
     args.save_epochs=dataset.save_epochs
@@ -4490,9 +4533,11 @@ def main():
         },
     ]
 
-    #optimizer = torch.optim.AdamW(optimizer_grouped_parameters, lr=args.learning_rate, betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps)
-    import bitsandbytes as bnb
-    optimizer = bnb.optim.AdamW8bit(optimizer_grouped_parameters,lr=args.learning_rate,betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps,optim_bits=32,min_8bit_size=4096)
+    if args.use_adamw8bit is None or not args.use_adamw8bit:
+        optimizer = torch.optim.AdamW(optimizer_grouped_parameters, lr=args.learning_rate, betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps)
+    else:
+        import bitsandbytes as bnb
+        optimizer = bnb.optim.AdamW8bit(optimizer_grouped_parameters,lr=args.learning_rate,betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps,optim_bits=32,min_8bit_size=4096)
 
     # DDP: optionally scale learning rate linearly with world_size
     _ws = get_world_size()
@@ -5119,6 +5164,8 @@ def main():
                 attention_mask = batch['attention_mask']
                 batch = batch['input_ids']
 
+                
+
                 if args.cache_max_batches is not None and cached >= int(args.cache_max_batches):
                     break
 
@@ -5335,6 +5382,13 @@ def main():
                     ) 
                      
                     model_to_save.config.save_pretrained(save_dir) 
+
+                    import gc
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+
+                    del shard_save_source
                 except Exception: 
                     pass 
                 _force_saved_config_dtype(save_dir) 
@@ -5510,7 +5564,9 @@ def main():
             dataset.model=model
             dataset._wait_for_memory_available()
 
-    model = model.to(torch.bfloat16)
+    if args.use_full_dtype:
+        model = model.to(amp_dtype)
+    torch.cuda.memory._record_memory_history(max_entries=300000)
 
     for epoch in range(resume_epoch, effective_num_train_epochs):
         for batch in dataloader:
@@ -5520,6 +5576,12 @@ def main():
             batch = batch['input_ids']
 
             count_steps += 1
+
+            int_list = batch.cpu().flatten().tolist()
+            if not all(tokenizer_manager.is_vaild_old_token_ids(layer_idx,int_list)):
+                print(f"\n=== Epoch {epoch+1}/{effective_num_train_epochs}, Step {count_steps} === batch.size={batch.size()} 出错了 batch={batch}")
+                continue
+
             #print(f"\n=== Epoch {epoch+1}/{effective_num_train_epochs}, Step {count_steps} === batch.size={batch.size()}")
             global_vars["global_step"] = global_step
 
@@ -5562,7 +5624,7 @@ def main():
             # 提前判断是否需要打印日志（在收集loss之前）
             should_log = (global_step % args.logging_steps == 0 and global_step > 0)
             if should_log:
-                global_vars["is_Loss_Log"] = False
+                global_vars["is_Loss_Log"] = args.global_vars_is_Loss_Log
             else:
                 global_vars["is_Loss_Log"] = False
             
@@ -5648,14 +5710,20 @@ def main():
                     if not isinstance(model, MandelbrotV1ForCausalLM):
                         model.module.last_layer_idx=None if use_dimensionality_reduction else layer_idx
                         model.module.bMax_frequency=use_dimensionality_reduction
-                    outputs = model(
-                        input_ids=input_ids,
-                        attention_mask=attention_mask,
-                        labels=labels,
-                        layer_idx=forward_layer_idx,
-                        use_cache=False,
-                    )
-
+                    try:
+                        outputs = model(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            labels=labels,
+                            layer_idx=forward_layer_idx,
+                            use_cache=False,
+                        )
+                    except torch.cuda.OutOfMemoryError:
+                        try:
+                            torch.cuda.memory._dump_snapshot(f"oom_snapshot_step{global_step}.pickle")
+                        except Exception as e:
+                            print(f"Snapshot failed: {e}")
+                        raise
                 if isinstance(outputs, dict):
                     loss = outputs.get("loss", None)
                     loss_list=outputs.get("loss_list", None)
@@ -5878,9 +5946,27 @@ def main():
             )
             early_stop= False
             if  should_log:
-                # val_loss, val_metric = evaluate(model, dataloader, device, tokenizer_manager)
+
                 avg_loss = synced_running_loss / args.logging_steps
-                val_loss = avg_loss  # 这里简单使用训练损失作为验证损失的占位符
+
+                if args.use_embedding_3D_view:
+                    mat = model.get_output_embeddings(use_dimensionality_reduction).emb.weight
+                    if mat is not None:
+                        mat = mat.float().cpu()  # 确保 CPU + FP32
+                        N = mat.shape[0]
+                        metadata = [f"token_{i}" for i in range(N)] 
+                        tb_writer.add_embedding(mat, metadata=metadata, tag='output_emb', global_step=global_step)
+                
+                if args.use_valid_dataset and args.valid_train_folder :
+
+                    
+
+                    val_loss, val_metric = evaluate(model, valid_dataloader, device, tokenizer_manager,layer_idx,use_dimensionality_reduction,args.max_valid_batches)
+                else:
+                    val_loss = avg_loss
+
+                
+   
                 tb_writer.add_scalar('valid/loss', val_loss, global_step)
                 # print(f"[EVAL] step={global_step} val_loss={val_loss:.4f}")
 
@@ -5922,7 +6008,7 @@ def main():
                     "enable_gpu_monitor", "enable_comm_monitor",
                     "enable_rank_analysis", "enable_id_analysis",
                     "enable_neuron_check", "debug_grad_stats",
-                    "open_jitter", "open_jitter_ignore", "enable_grad_norm_monitor",
+                    "open_jitter", "open_jitter_ignore", "enable_grad_norm_monitor","global_vars_is_Loss_Log","use_valid_dataset","use_embedding_3D_view"
                 }
                 if os.path.exists(_gv_path):
                     try:
@@ -6201,7 +6287,7 @@ def main():
         else:
             dataloader.dataset.close()
     
-
+    torch.cuda.memory._record_memory_history(enabled=None)
     # final save    
     os.makedirs(final_dir, exist_ok=True)
     
@@ -6328,7 +6414,7 @@ def main():
     
     tokenizer.save_pretrained(final_dir)
     # Final trainer state save: skip for incremental expansion runs.
-    if not (is_incremental_expand):
+    if not (is_incremental_expand) or True:
         torch.save({
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
@@ -6500,22 +6586,76 @@ def main():
     if ddp_enabled:
         cleanup_ddp()
 
-def evaluate(model, valid_loader, device='cuda', tokenizer_manager=None, layer_idx=0):
+def evaluate(model, valid_loader, device='cuda', tokenizer_manager=None, layer_idx=0, use_dimensionality_reduction=False, max_batches=None):
     total = 0.0
     n_seen = 0
+    # 保存并切换模型模式
+    model_was_training = model.training
+    
+    loss_list_all = []
+    batch_idx = 0
+
+   # 关闭梯度计算，省显存提速
     for batch in valid_loader:
-        input_ids = batch.to(device, non_blocking=True)
-        global_ids = tokenizer_manager._local_to_global_ids(layer_idx, input_ids.view(-1))
-        input_ids = global_ids.view(1, -1)
-        labels = input_ids.clone()
-        outputs = model(input_ids=input_ids, labels=labels, layer_idx=layer_idx)
-        loss = outputs.loss
-        bs = input_ids.size(0)
-        total += loss.item() * bs
-        n_seen += bs
+        try:
+            batch_idx += 1
+            attention_mask = batch['attention_mask']
+            input_ids = batch['input_ids'].to(device, non_blocking=True)
+
+            if use_dimensionality_reduction:
+                if tokenizer_manager is None:
+                    raise RuntimeError("tokenizer_manager is required when use_dimensionality_reduction=True")
+                global_ids = tokenizer_manager._local_to_global_ids(layer_idx, input_ids.view(-1))
+                input_ids = get_inputs(global_ids).to(device, non_blocking=True)
+
+            labels = input_ids.clone()
+
+            forward_layer_idx = layer_idx if not use_dimensionality_reduction else None
+
+            # 安全访问 model.module
+            inner_model = model.module if hasattr(model, 'module') else model
+            if not isinstance(inner_model, MandelbrotV1ForCausalLM):
+                inner_model.last_layer_idx = None if use_dimensionality_reduction else layer_idx
+                inner_model.bMax_frequency = use_dimensionality_reduction
+
+            outputs = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                labels=labels,
+                layer_idx=forward_layer_idx,
+                use_cache=False,
+            )
+
+            if isinstance(outputs, dict):
+                loss = outputs.get("loss", None)
+                loss_list = outputs.get("loss_list", None)
+            else:
+                loss = getattr(outputs, "loss", None)
+                loss_list = getattr(outputs, "loss_list", None)
+
+            if loss is None:
+                print("WARNING: model returned no loss, skipping batch")
+                continue
+
+            bs = input_ids.size(0)
+            total += loss.item() * bs
+            n_seen += bs
+
+            if loss_list is not None:
+                loss_list_all.append(loss_list)
+
+            if max_batches is not None and batch_idx >= max_batches:
+                break
+
+        except Exception as e:
+            print(f"WARNING: validation batch failed with error: {e}, skipping batch")
+            continue
+
     val_loss = total / max(1, n_seen)
-    print(" val_loss=", val_loss)
-    return val_loss, None
+    print(f" val_loss={val_loss:.6f}, samples={n_seen}")
+
+
+    return val_loss, loss_list_all if loss_list_all else None
 
 if __name__ == "__main__":
     # print(f"MAIN start pid={os.getpid()}", flush=True)

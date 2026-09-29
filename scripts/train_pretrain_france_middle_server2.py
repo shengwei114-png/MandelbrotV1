@@ -2135,25 +2135,7 @@ def get_cosine_schedule_with_warmup_and_min_lr(optimizer, num_warmup_steps, num_
 print(f"TOP import pid={os.getpid()}, __name__=__name__", flush=True)
 
 
-def get_cosine_schedule_with_warmup_and_min_lr(optimizer, num_warmup_steps, num_training_steps, min_lr_ratio=0.1, last_epoch=-1):
-    """
-    Create a schedule with a learning rate that decreases following a cosine curve after linear warmup.
-    The minimum learning rate is determined by min_lr_ratio * initial_lr.
-    """
-    def lr_lambda(current_step):
-        if current_step < num_warmup_steps:
-            # +1 避免 step 0 时 lr=0，同时保证 warmup 最后一步 lr=base_lr
-            return float(current_step + 1) / float(max(1, num_warmup_steps))
-        if num_training_steps <= num_warmup_steps:
-            return 1.0  # 无 decay：warmup 后保持 constant lr
-        progress = float(current_step - num_warmup_steps) / float(max(1, num_training_steps - num_warmup_steps))
-        progress = min(max(progress, 0.0), 1.0)  # 钳制在 [0, 1]，防止负值或越界
-        cosine_factor = (math.cos(math.pi * progress) + 1) / 2
-        return max(min_lr_ratio, cosine_factor)
-    
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda, last_epoch)
 
-print(f"TOP import pid={os.getpid()}, __name__=__name__", flush=True)
 
 # ===== 1. 添加资源监控函数 =====
 def check_memory():
@@ -2292,7 +2274,14 @@ def cleanup_ddp():
     if dist.is_available() and dist.is_initialized():
         dist.destroy_process_group()
 
-
+def parse_expert_mapping(arg_value):
+    try:
+        key, value = arg_value.split(":")
+        return int(key), int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"Invalid format '{arg_value}'. Expected format: block_idx:expert_id (e.g., 5:2)"
+        )
 # ------------------------
 # Training
 # ------------------------
@@ -2320,7 +2309,7 @@ def parse_args():
 
     # optimization (client-side)
     p.add_argument("--per_device_train_batch_size", type=int, default=6)  # 提高batch_size充分利用显存
-    p.add_argument("--prefetch_size", type=int, default=6, help="Number of batches to prefetch in the background")
+    p.add_argument("--prefetch_size", type=int, default=4, help="Number of batches to prefetch in the background")
     p.add_argument("--max_steps", type=int, default=-1)
     p.add_argument("--max_epochs", type=int, default=-1, help="Maximum number of training epochs")
     p.add_argument("--min_loss", type=float, default=0.01, help="Minimum loss threshold to stop training")
@@ -2342,6 +2331,7 @@ def parse_args():
     p.add_argument("--logging_steps", type=int, default=100)  # 更频繁的日志输出，便于监控
     p.add_argument("--logging_epochs", type=int, default=100, help="Log metrics every N epochs (like logging_steps)")
     p.add_argument("--global_vars_interval", type=int, default=100, help="每多少步将全局变量写入JSON文件（默认与--logging_steps相同）")
+    p.add_argument("--global_vars_is_Loss_Log", type=bool, default=False, help="是否开启全局打印变量功能（默认False）")
     p.add_argument(
         "--debug_grad_stats",
         action="store_true",
@@ -2408,6 +2398,8 @@ def parse_args():
     p.add_argument("--save_steps", type=int, default=-1)
     p.add_argument("--save_epochs", type=int, default=-1, help="Save checkpoint every N epochs when --save_strategy epoch")
     p.add_argument("--use_cross_card_op", type=bool, default=True, help="是否使用梯度回传")
+    p.add_argument("--use_adamw8bit", type=bool, default=True, help="是否使用adamw8bit")
+    p.add_argument("--use_full_dtype", type=bool, default=True, help="是否使用use_full_dtype")
     p.add_argument(
         "--precision",
         type=str,
@@ -2424,8 +2416,8 @@ def parse_args():
     )
     p.add_argument("--fp16", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--bf16", action="store_true", help=argparse.SUPPRESS)
-    #p.add_argument("--resume_from_checkpoint", type=str, default=None, help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
-    p.add_argument("--resume_from_checkpoint", type=str, default="/root/autodl-tmp/MandelbrotV1/outputs_incremental_pretraining_middle2/checkpoint-400000_new", help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
+    p.add_argument("--resume_from_checkpoint", type=str, default=None, help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
+    #p.add_argument("--resume_from_checkpoint", type=str, default="/root/autodl-tmp/MandelbrotV1/outputs_incremental_pretraining_middle2/checkpoint-200000_new_new", help="Path to a checkpoint to resume training from (overrides --model_name_or_path)")
     p.add_argument("--max_grad_norm", type=float, default=1.0)
     p.add_argument("--by_eos", type=bool, default = None, help="是否按EOS截断")
     p.add_argument("--is_Distribution", type=bool, default=True, help="是否分布式增量预训练")
@@ -2535,7 +2527,7 @@ def parse_args():
     p.add_argument(
         "--freeze_embeddings",
         type=bool,
-        default=False
+        default=True
         ,
         help="When using --train_only_*, also keep embeddings trainable (default: frozen).",
     )
@@ -2605,16 +2597,19 @@ def parse_args():
         help="When training from block-output cache: stop executing at this block idx (usually cache_after_block_idx).",
     )
     p.add_argument(
-        "--cache_start_expert_id",
-        type=int,
-        default=0,
-        help="When training from block-output cache: start executing from this block idx (usually cache_after_block_idx+1).",
+        "--cache_start_expert_ids",
+        type=parse_expert_mapping,
+        nargs="+",
+        default=[],
+        help="Mapping of block_idx to start_expert_id. Format: block_idx:expert_id (e.g., 5:2 10:4)",
     )
+
     p.add_argument(
-        "--cache_end_expert_id",
-        type=int,
-        default=0,
-        help="When training from block-output cache: stop executing at this block idx (usually cache_after_block_idx).",
+        "--cache_end_expert_ids",
+        type=parse_expert_mapping,
+        nargs="+",
+        default=[],
+        help="Mapping of block_idx to end_expert_id. Format: block_idx:expert_id (e.g., 5:2 10:4)",
     )
     p.add_argument("--max_seq_length", type=int, default=512, help="Maximum sequence length")
     p.add_argument("--dataloader_num_workers", type=int, default=0, help="Number of subprocesses for data loading")
@@ -2681,7 +2676,7 @@ def parse_args():
     p.add_argument("--valid_loader", type=DataLoader, default=None, help="Path to validation data folder")
     
     p.add_argument("--device", type=str, choices=["auto", "cuda", "cpu"], default="auto", help="Device to run training on: 'auto' (default), 'cuda', or 'cpu'")
-
+    p.add_argument("--train_with_inference", type=bool, default=False, help="Whether to train with inference mode enabled (torch.inference_mode())")
     return p.parse_args()
 
 
@@ -3071,7 +3066,7 @@ def main():
     print("[ImportCheck] modeling_MandelbrotV1:", modeling_module.__file__)
 
 
-    log_dir=os.path.join(args.output_dir, "logs_251104")
+    log_dir=os.path.join(args.output_dir, f"logs_{int(time.time())}")
     os.makedirs(log_dir, exist_ok=True)
 
     # Only rank 0 writes to TensorBoard; others get a no-op writer
@@ -3455,8 +3450,8 @@ def main():
     start_block_idx = int(args.cache_start_block_idx)
     end_block_idx = int(args.cache_end_block_idx)
 
-    start_expert_id = int(args.cache_start_expert_id)
-    end_expert_id = int(args.cache_end_expert_id)
+    start_expert_ids = dict(args.cache_start_expert_ids) if args.cache_start_expert_ids else None
+    end_expert_ids = dict(args.cache_end_expert_ids) if args.cache_end_expert_ids else None
 
     if args.generate_block_output_cache or args.use_block_output_cache:
         total_blocks = int(getattr(config, "num_hidden_blocks", 0) or 0)
@@ -3479,6 +3474,7 @@ def main():
             else:
                 raise FileNotFoundError("No valid weights found in init_dir.")
         return base_sd
+
     # ==================================================================
     # 第三步：【权重级】根据条件选择加载方式（保留原有加载策略循环）
     # ==================================================================
@@ -3501,11 +3497,10 @@ def main():
                 # 自定义业务参数安全进入 __init__，绝不经过任何黑盒
                 model = MandelbrotV1ForCausalLM(
                     config=config, 
-                    #torch_dtype=torch.bfloat16,
                     start_block_idx=start_block_idx, 
                     end_block_idx=end_block_idx,
-                    start_expert_id=start_expert_id,
-                    end_expert_id=end_expert_id,
+                    start_expert_ids=start_expert_ids,
+                    end_expert_ids=end_expert_ids,
                     is_Distribution=args.is_Distribution, 
                     distribution_Type=args.distribution_Type
                 )
@@ -3548,11 +3543,10 @@ def main():
         # 无预训练权重，直接随机初始化
         model = MandelbrotV1ForCausalLM(
             config=config, 
-            #torch_dtype=torch.bfloat16,
             start_block_idx=start_block_idx,
             end_block_idx=end_block_idx,
-            start_expert_id=start_expert_id,
-            end_expert_id=end_expert_id,
+            start_expert_ids=start_expert_ids,
+            end_expert_ids=end_expert_ids,
             is_Distribution=args.is_Distribution,
             distribution_Type=args.distribution_Type,
         )
@@ -4345,9 +4339,11 @@ def main():
         },
     ]
 
-    #optimizer = torch.optim.AdamW(optimizer_grouped_parameters, lr=args.learning_rate, betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps)
-    import bitsandbytes as bnb
-    optimizer = bnb.optim.AdamW8bit(optimizer_grouped_parameters,lr=args.learning_rate,betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps,optim_bits=32,min_8bit_size=4096)
+    if args.use_adamw8bit is None or not args.use_adamw8bit:
+        optimizer = torch.optim.AdamW(optimizer_grouped_parameters, lr=args.learning_rate, betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps)
+    else:
+        import bitsandbytes as bnb
+        optimizer = bnb.optim.AdamW8bit(optimizer_grouped_parameters,lr=args.learning_rate,betas=(args.adam_beta1, args.adam_beta2), eps=args.adam_eps,optim_bits=32,min_8bit_size=4096)
 
     # DDP: optionally scale learning rate linearly with world_size
     _ws = get_world_size()
@@ -5354,7 +5350,8 @@ def main():
             dataset.model=model
             dataset._wait_for_memory_available()
 
-    model = model.to(torch.bfloat16)
+    if args.use_full_dtype:
+        model = model.to(amp_dtype)
 
     for epoch in range(resume_epoch, effective_num_train_epochs):
         for batch in dataloader:
@@ -5364,6 +5361,12 @@ def main():
             batch = batch['input_ids']
 
             count_steps += 1
+
+            int_list = batch.cpu().flatten().tolist()
+            if not all(tokenizer_manager.is_vaild_old_token_ids(layer_idx,int_list)):
+                print(f"\n=== Epoch {epoch+1}/{effective_num_train_epochs}, Step {count_steps} === batch.size={batch.size()} 出错了 batch={batch}")
+                continue
+            
             #print(f"\n=== Epoch {epoch+1}/{effective_num_train_epochs}, Step {count_steps} === batch.size={batch.size()}")
             global_vars["global_step"] = global_step
 
@@ -5406,7 +5409,7 @@ def main():
             # 提前判断是否需要打印日志（在收集loss之前）
             should_log = (global_step % args.logging_steps == 0 and global_step > 0)
             if should_log:
-                global_vars["is_Loss_Log"] = False
+                global_vars["is_Loss_Log"] = args.global_vars_is_Loss_Log
             else:
                 global_vars["is_Loss_Log"] = False
             
@@ -5767,7 +5770,7 @@ def main():
                     "enable_gpu_monitor", "enable_comm_monitor",
                     "enable_rank_analysis", "enable_id_analysis",
                     "enable_neuron_check", "debug_grad_stats",
-                    "open_jitter", "open_jitter_ignore", "enable_grad_norm_monitor",
+                    "open_jitter", "open_jitter_ignore", "enable_grad_norm_monitor","global_vars_is_Loss_Log"
                 }
                 if os.path.exists(_gv_path):
                     try:
